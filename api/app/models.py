@@ -59,6 +59,12 @@ class Entrenador(Base):
     # Onboarding / Primer uso guiado
     onboarding_completado    = Column(Boolean, default=False, server_default='false', nullable=False)
 
+    # Configuración avanzada opcional (Aproximaciones, RIR/RPE, Visibilidad Alumno)
+    config_entrenamiento       = Column(JSON, default=dict, server_default='{}')
+    config_visibilidad_alumno  = Column(JSON, default=dict, server_default='{}')
+    config_anamnesis           = Column(JSON, default=dict, server_default='{}')
+    config_checkin_pre         = Column(JSON, default=dict, server_default='{}')
+
     usuario = relationship("Usuario")
 
 class PagoEntrenador(Base):
@@ -184,6 +190,14 @@ class RutinaEjercicio(Base):
     orden = Column(Integer, nullable=False)
     nota_entrenador = Column(String, nullable=True)
 
+    # Configuración opcional de Aproximaciones, Rango de Reps e Intensidad (RIR/RPE)
+    series_aproximacion = Column(Integer, default=0, server_default='0', nullable=False)
+    detalle_aproximacion = Column(String, nullable=True)
+    reps_min = Column(Integer, nullable=True)
+    reps_max = Column(Integer, nullable=True)
+    tipo_intensidad = Column(String, nullable=True) # None, 'rir', 'rpe'
+    valor_intensidad_objetivo = Column(Float, nullable=True)
+
     ejercicio = relationship("Ejercicio")
     dia = relationship("RutinaDia", overlaps="ejercicios")
 
@@ -196,6 +210,14 @@ class EntrenamientoSesion(Base):
     fecha_fin = Column(DateTime, nullable=True)
     estado = Column(String, nullable=False) # 'completado', 'incompleto'
 
+    # Feedback Post-Entreno y Alertas de Molestia
+    srpe = Column(Integer, nullable=True)
+    comentario_alumno = Column(String, nullable=True)
+    reporto_molestia = Column(Boolean, default=False, server_default='false', nullable=False)
+    detalle_molestia = Column(JSON, nullable=True)
+    alerta_molestia_resuelta = Column(Boolean, default=False, server_default='false', nullable=False)
+    notas_ejercicios = Column(JSON, default=dict, server_default='{}')
+
     sets = relationship("EntrenamientoSetReal", cascade="all, delete-orphan", backref="sesion")
 
 class EntrenamientoSetReal(Base):
@@ -205,7 +227,11 @@ class EntrenamientoSetReal(Base):
     id_rutina_ejercicio = Column(UUID(as_uuid=True), ForeignKey("rutinas_ejercicios.id_rutina_ejercicio"), nullable=False, index=True)
     peso_usado = Column(Float, nullable=False)
     reps_logradas = Column(Integer, nullable=False)
-    rpe = Column(Integer, nullable=True)
+    rpe = Column(Float, nullable=True)
+    rir = Column(Float, nullable=True)
+    tipo_serie = Column(String, default="efectiva", server_default="efectiva", nullable=False) # 'aproximacion' | 'efectiva'
+    orden_serie = Column(Integer, nullable=True)
+    nota_alumno = Column(String, nullable=True)
 
     rutina_ejercicio = relationship("RutinaEjercicio")
 
@@ -357,5 +383,44 @@ class ConsentimientoMenor(Base):
     user_agent_autorizacion = Column(String, nullable=True)
     version_politica = Column(String, default="v1.0-2026-10", nullable=False)
     estado = Column(String, default="pendiente", nullable=False) # 'pendiente', 'autorizado', 'revocado'
+
+    alumno = relationship("Alumno")
+
+
+class AnamnesisAlumno(Base):
+    __tablename__ = "anamnesis_alumnos"
+    id_anamnesis = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id_alumno = Column(UUID(as_uuid=True), ForeignKey("alumnos.id_usuario"), unique=True, nullable=False, index=True)
+    fecha_creacion = Column(DateTime, default=datetime.utcnow, nullable=False)
+    fecha_actualizacion = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    objetivo_principal = Column(String, nullable=True)
+    experiencia_previa = Column(String, nullable=True)
+    dias_disponibles = Column(Integer, nullable=True)
+    lesiones_o_molestias = Column(String, nullable=True)
+    habitos_sueno_estres = Column(String, nullable=True)
+    comentario_libre = Column(String, nullable=True)
+    respuestas_personalizadas = Column(JSON, default=dict, server_default='{}')
+
+    alumno = relationship("Alumno")
+
+
+class CheckinPreEntreno(Base):
+    __tablename__ = "checkins_pre_entreno"
+    id_checkin = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id_alumno = Column(UUID(as_uuid=True), ForeignKey("alumnos.id_usuario"), nullable=False, index=True)
+    id_sesion = Column(UUID(as_uuid=True), ForeignKey("entrenamiento_sesiones.id_sesion"), nullable=True, index=True)
+    fecha = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+    energia = Column(Integer, nullable=True)         # 1-5
+    sueno = Column(Integer, nullable=True)           # 1-5
+    estres = Column(Integer, nullable=True)          # 1-5 (5 = muy estresado)
+    dolor_muscular = Column(Integer, nullable=True)  # 1-5 (5 = mucho dolor)
+    readiness_score = Column(Float, nullable=True)   # 0-100 autocalculado
+
+    tiene_molestia = Column(Boolean, default=False, server_default='false', nullable=False)
+    zonas_molestia = Column(JSON, default=list, server_default='[]')
+    comentario_libre = Column(String, nullable=True)
+    respuestas_extra = Column(JSON, default=dict, server_default='{}')
 
     alumno = relationship("Alumno")

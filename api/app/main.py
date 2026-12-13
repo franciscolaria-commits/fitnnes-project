@@ -59,6 +59,34 @@ try:
         conn.execute(text("ALTER TABLE entrenadores ADD COLUMN IF NOT EXISTS fecha_cancelacion TIMESTAMP"))
         conn.execute(text("ALTER TABLE entrenadores ADD COLUMN IF NOT EXISTS prorroga_dias INTEGER DEFAULT 0"))
         conn.execute(text("ALTER TABLE entrenadores ADD COLUMN IF NOT EXISTS fecha_fin_prorroga TIMESTAMP"))
+        conn.execute(text("ALTER TABLE entrenadores ADD COLUMN IF NOT EXISTS config_entrenamiento JSON DEFAULT '{}'::json"))
+        conn.execute(text("ALTER TABLE entrenadores ADD COLUMN IF NOT EXISTS config_visibilidad_alumno JSON DEFAULT '{}'::json"))
+        conn.execute(text("ALTER TABLE entrenadores ADD COLUMN IF NOT EXISTS config_anamnesis JSON DEFAULT '{}'::json"))
+        conn.execute(text("ALTER TABLE entrenadores ADD COLUMN IF NOT EXISTS config_checkin_pre JSON DEFAULT '{}'::json"))
+
+        # Fase 1: Aproximaciones, RIR/RPE y Feedback
+        conn.execute(text("ALTER TABLE rutinas_ejercicios ADD COLUMN IF NOT EXISTS series_aproximacion INTEGER NOT NULL DEFAULT 0"))
+        conn.execute(text("ALTER TABLE rutinas_ejercicios ADD COLUMN IF NOT EXISTS detalle_aproximacion VARCHAR"))
+        conn.execute(text("ALTER TABLE rutinas_ejercicios ADD COLUMN IF NOT EXISTS reps_min INTEGER"))
+        conn.execute(text("ALTER TABLE rutinas_ejercicios ADD COLUMN IF NOT EXISTS reps_max INTEGER"))
+        conn.execute(text("ALTER TABLE rutinas_ejercicios ADD COLUMN IF NOT EXISTS tipo_intensidad VARCHAR"))
+        conn.execute(text("ALTER TABLE rutinas_ejercicios ADD COLUMN IF NOT EXISTS valor_intensidad_objetivo DOUBLE PRECISION"))
+
+        conn.execute(text("ALTER TABLE entrenamiento_sesiones ADD COLUMN IF NOT EXISTS srpe INTEGER"))
+        conn.execute(text("ALTER TABLE entrenamiento_sesiones ADD COLUMN IF NOT EXISTS comentario_alumno VARCHAR"))
+        conn.execute(text("ALTER TABLE entrenamiento_sesiones ADD COLUMN IF NOT EXISTS reporto_molestia BOOLEAN NOT NULL DEFAULT FALSE"))
+        conn.execute(text("ALTER TABLE entrenamiento_sesiones ADD COLUMN IF NOT EXISTS detalle_molestia JSON"))
+        conn.execute(text("ALTER TABLE entrenamiento_sesiones ADD COLUMN IF NOT EXISTS alerta_molestia_resuelta BOOLEAN NOT NULL DEFAULT FALSE"))
+        conn.execute(text("ALTER TABLE entrenamiento_sesiones ADD COLUMN IF NOT EXISTS notas_ejercicios JSON DEFAULT '{}'::json"))
+
+        conn.execute(text("ALTER TABLE entrenamiento_sets_reales ADD COLUMN IF NOT EXISTS rir DOUBLE PRECISION"))
+        conn.execute(text("ALTER TABLE entrenamiento_sets_reales ADD COLUMN IF NOT EXISTS tipo_serie VARCHAR NOT NULL DEFAULT 'efectiva'"))
+        conn.execute(text("ALTER TABLE entrenamiento_sets_reales ADD COLUMN IF NOT EXISTS orden_serie INTEGER"))
+        conn.execute(text("ALTER TABLE entrenamiento_sets_reales ADD COLUMN IF NOT EXISTS nota_alumno VARCHAR"))
+        try:
+            conn.execute(text("ALTER TABLE entrenamiento_sets_reales ALTER COLUMN rpe TYPE DOUBLE PRECISION USING rpe::double precision"))
+        except Exception:
+            pass
         has_onboarding_col = conn.execute(text(
             "SELECT 1 FROM information_schema.columns WHERE table_name = 'entrenadores' AND column_name = 'onboarding_completado'"
         )).scalar()
@@ -77,6 +105,14 @@ try:
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_pagos_alumnos_alumno_mes ON pagos_alumnos (id_alumno, anio_mes)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ejercicios_entrenador ON ejercicios (id_entrenador)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_rutinas_entrenador ON rutinas (id_entrenador)"))
+        # Recrear vistas materializadas si aún no excluyen series de aproximación
+        mv_rep_def = conn.execute(text("SELECT definition FROM pg_matviews WHERE matviewname = 'mv_rep_maxes'")).scalar()
+        if mv_rep_def and "tipo_serie" not in mv_rep_def:
+            conn.execute(text("DROP MATERIALIZED VIEW IF EXISTS mv_rep_maxes"))
+        mv_chart_def = conn.execute(text("SELECT definition FROM pg_matviews WHERE matviewname = 'mv_student_progress_chart'")).scalar()
+        if mv_chart_def and "tipo_serie" not in mv_chart_def:
+            conn.execute(text("DROP MATERIALIZED VIEW IF EXISTS mv_student_progress_chart"))
+
         conn.execute(text("""
             CREATE MATERIALIZED VIEW IF NOT EXISTS mv_rep_maxes AS
             SELECT
@@ -92,6 +128,7 @@ try:
             JOIN entrenamiento_sesiones ses ON set_r.id_sesion = ses.id_sesion
             JOIN rutinas_ejercicios re ON set_r.id_rutina_ejercicio = re.id_rutina_ejercicio
             WHERE ses.estado = 'completado'
+              AND COALESCE(set_r.tipo_serie, 'efectiva') != 'aproximacion'
               AND set_r.peso_usado > 0
               AND set_r.reps_logradas > 0
             GROUP BY
@@ -117,6 +154,7 @@ try:
             JOIN rutinas_ejercicios re ON set_r.id_rutina_ejercicio = re.id_rutina_ejercicio
             JOIN ejercicios e ON re.id_ejercicio = e.id_ejercicio
             WHERE ses.estado = 'completado'
+              AND COALESCE(set_r.tipo_serie, 'efectiva') != 'aproximacion'
               AND set_r.peso_usado > 0
               AND set_r.reps_logradas > 0
             GROUP BY ses.id_alumno, e.id_ejercicio, e.nombre, DATE(ses.fecha_inicio)
@@ -142,6 +180,8 @@ from app.routers.cron import router as cron_router
 from app.routers.evaluations import router as evaluations_router
 from app.routers.qr import router as qr_router
 from app.routers.gym_config import router as gym_config_router
+from app.routers.assessments import router as assessments_router
+from app.routers.analytics import router as analytics_router
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -222,6 +262,9 @@ async def parental_consent_guardian_middleware(request: Request, call_next):
         "/api/v1/students/me/asistencias",
         "/api/v1/students/me/progress_chart",
         "/api/v1/students/me/attendance",
+        "/api/v1/students/me/anamnesis",
+        "/api/v1/students/me/pre-checkin",
+        "/api/v1/students/me/analytics",
     )
     if any(path.startswith(prefix) for prefix in guarded_prefixes):
         auth_header = request.headers.get("authorization")
@@ -295,6 +338,8 @@ app.include_router(cron_router)
 app.include_router(evaluations_router)
 app.include_router(qr_router)
 app.include_router(gym_config_router)
+app.include_router(assessments_router)
+app.include_router(analytics_router)
 
 
 
