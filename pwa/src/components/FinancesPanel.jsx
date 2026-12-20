@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { ChevronLeft, ChevronRight, DollarSign, Ban, CheckCircle, MessageCircle, BarChart2, TrendingUp, Users, Dumbbell, Ticket, AlertCircle } from 'lucide-react';
+import { ChevronLeft, ChevronRight, DollarSign, Ban, CheckCircle, MessageCircle, BarChart2, TrendingUp, Users, Dumbbell, Ticket, AlertCircle, AlertTriangle, RotateCcw, Send, X, History } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { DEMO_FINANCE_SUMMARY, DEMO_PAYMENT_ROW } from '../utils/onboardingDemoData.js';
 
@@ -10,9 +10,15 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
   const [loading, setLoading] = useState(false);
   
   const [filter, setFilter] = useState('todos'); // todos, pagados, pendientes, vencen_2_dias, vencen_hoy, vencidos
+  const [waFilter, setWaFilter] = useState('todos'); // todos, avisados, sin_avisar, error
   const [chartMonths, setChartMonths] = useState(6);
   const [searchQuery, setSearchQuery] = useState('');
   const [reloadModal, setReloadModal] = useState({ isOpen: false, studentId: null, defaultPkgId: null });
+  const [waStatus, setWaStatus] = useState(null);
+  const [waConfig, setWaConfig] = useState(null);
+  const [waHistoryModal, setWaHistoryModal] = useState({ isOpen: false, student: null, logs: [], loading: false });
+  const [waManualModal, setWaManualModal] = useState({ isOpen: false, student: null, message: '', sending: false });
+  const [dueDateModal, setDueDateModal] = useState({ isOpen: false, student: null, dateValue: '', saving: false });
 
   const isGymMode = gymConfig?.tipo_cuenta === 'gimnasio';
   const gymTipoCobro = gymConfig?.gym_tipo_cobro || '';
@@ -23,6 +29,19 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
   useEffect(() => {
     loadFinances();
   }, [currentDate]);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      api.get('/api/v1/coaches/whatsapp/status').catch(() => null),
+      api.get('/api/v1/coaches/whatsapp/config').catch(() => null),
+    ]).then(([st, cfg]) => {
+      if (!active) return;
+      if (st) setWaStatus(st);
+      if (cfg) setWaConfig(cfg);
+    });
+    return () => { active = false; };
+  }, []);
 
   const loadFinances = async () => {
     setLoading(true);
@@ -79,20 +98,41 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
     }
   };
 
-  const handleUpdatePaymentDate = async (studentId) => {
-    const diaStr = window.prompt("Ingresa el nuevo DÍA DEL MES (1-31) en que este alumno debe pagar siempre:");
-    if (!diaStr) return;
-    const dia = parseInt(diaStr);
-    if (isNaN(dia) || dia < 1 || dia > 31) {
-       await modal.alert("Día inválido. Debe ser un número entre 1 y 31.");
-       return;
+  const handleOpenDueDateModal = (student) => {
+    let initial = '';
+    if (student?.fecha_vencimiento_pago) {
+      const d = new Date(student.fecha_vencimiento_pago);
+      const y = d.getUTCFullYear();
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      initial = `${y}-${m}-${day}`;
+    } else {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, '0');
+      const day = String(now.getDate()).padStart(2, '0');
+      initial = `${y}-${m}-${day}`;
     }
+    setDueDateModal({ isOpen: true, student, dateValue: initial, saving: false });
+  };
+
+  const handleSaveDueDate = async () => {
+    const { student, dateValue } = dueDateModal;
+    if (!student || !dateValue) {
+      await modal.alert("Debes seleccionar una fecha de vencimiento válida.");
+      return;
+    }
+    setDueDateModal(prev => ({ ...prev, saving: true }));
     try {
-      await api.patch(`/api/v1/coaches/students/${studentId}/payment_date`, { dia_vencimiento_personalizado: dia });
+      await api.patch(`/api/v1/coaches/students/${student.id_alumno}/payment_date`, {
+        fecha_vencimiento_pago: dateValue,
+      });
+      setDueDateModal({ isOpen: false, student: null, dateValue: '', saving: false });
       await loadStudents();
       await loadFinances();
     } catch (error) {
-      await modal.alert(`Error al actualizar el día de pago: ${error.message}`);
+      setDueDateModal(prev => ({ ...prev, saving: false }));
+      await modal.alert(`Error al actualizar la fecha de vencimiento: ${error.message}`);
     }
   };
 
@@ -281,10 +321,99 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
       await modal.alert("El alumno no ha registrado su número de WhatsApp en su perfil.");
       return;
     }
-    const message = `Hola ${student.nombre_alumno}, te recuerdo que tu pago mensual de ${displayMonthYear} está pendiente. ¡Saludos!`;
-    const encodedMessage = encodeURIComponent(message);
+    const defaultMsg = `Hola ${student.nombre_alumno}, te recuerdo que tu pago mensual de ${displayMonthYear} está pendiente. ¡Saludos!`;
+
+    if (waStatus?.status === 'connected') {
+      setWaManualModal({ isOpen: true, student, message: defaultMsg, sending: false });
+      return;
+    }
+
+    const encodedMessage = encodeURIComponent(defaultMsg);
     const wurl = `https://wa.me/${student.telefono_alumno}?text=${encodedMessage}`;
     window.open(wurl, '_blank');
+
+    try {
+      await api.post('/api/v1/coaches/whatsapp/send-manual', {
+        id_alumno: student.id_alumno,
+        mensaje: defaultMsg,
+        via_wa_me: true,
+        anio_mes: monthYearString,
+      });
+      await loadFinances();
+    } catch (_) {
+      // No bloquear al entrenador si falla el registro
+    }
+  };
+
+  const handleConfirmSendManualWA = async () => {
+    const { student, message } = waManualModal;
+    if (!student || !message.trim()) return;
+    setWaManualModal(prev => ({ ...prev, sending: true }));
+    try {
+      await api.post('/api/v1/coaches/whatsapp/send-manual', {
+        id_alumno: student.id_alumno,
+        mensaje: message.trim(),
+        via_wa_me: false,
+        anio_mes: monthYearString,
+      });
+      setWaManualModal({ isOpen: false, student: null, message: '', sending: false });
+      await loadFinances();
+      await modal.alert(`Recordatorio enviado por WhatsApp a ${student.nombre_alumno}.`);
+    } catch (err) {
+      setWaManualModal(prev => ({ ...prev, sending: false }));
+      await modal.alert(err?.message || 'Error enviando mensaje por WhatsApp.');
+    }
+  };
+
+  const handleOpenWaHistory = async (student) => {
+    setWaHistoryModal({ isOpen: true, student, logs: [], loading: true });
+    try {
+      const logs = await api.get(`/api/v1/coaches/whatsapp/logs/${student.id_alumno}`);
+      setWaHistoryModal({ isOpen: true, student, logs: Array.isArray(logs) ? logs : [], loading: false });
+    } catch (e) {
+      setWaHistoryModal({ isOpen: true, student, logs: [], loading: false });
+    }
+  };
+
+  const handleRetryWaLog = async (logId) => {
+    try {
+      await api.post(`/api/v1/coaches/whatsapp/logs/${logId}/retry`, {});
+      if (waHistoryModal.student) {
+        const logs = await api.get(`/api/v1/coaches/whatsapp/logs/${waHistoryModal.student.id_alumno}`);
+        setWaHistoryModal(prev => ({ ...prev, logs: Array.isArray(logs) ? logs : [] }));
+      }
+      await loadFinances();
+      await modal.alert('Recordatorio reenviado correctamente.');
+    } catch (err) {
+      await modal.alert(err?.message || 'Error al reintentar el envío.');
+    }
+  };
+
+  const formatDueDate = (iso) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const year = d.getUTCFullYear();
+    return `${day}/${month}/${year}`;
+  };
+
+  const formatShortDate = (iso) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' });
+  };
+
+  const formatRuleLabel = (tipo) => {
+    const map = {
+      antes_vencimiento: 'Antes de vencer',
+      dia_vencimiento: 'Día de vencimiento',
+      despues_vencimiento: 'Vencido',
+      pocas_clases: 'Pocas clases',
+      sin_clases: 'Sin clases',
+      manual: 'Manual',
+    };
+    return map[tipo] || tipo;
   };
 
   const realPayments = Array.isArray(payments) ? payments : [];
@@ -298,6 +427,14 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
       const name = (p.nombre_alumno || '').toLowerCase();
       const email = (p.email_alumno || '').toLowerCase();
       if (!name.includes(q) && !email.includes(q)) return false;
+    }
+    if (waFilter === 'avisados') {
+      if (p.ultimo_recordatorio_wa?.estado !== 'enviado') return false;
+    } else if (waFilter === 'sin_avisar') {
+      if (p.ultimo_recordatorio_wa?.estado === 'enviado') return false;
+    } else if (waFilter === 'error') {
+      const st = p.ultimo_recordatorio_wa?.estado;
+      if (!st || st === 'enviado') return false;
     }
     if (filter === 'pagados') return p.pagado;
     if (filter === 'pendientes') return !p.pagado;
@@ -322,6 +459,19 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
 
   return (
     <div className="space-y-6">
+
+      {/* Alerta si automatización está activa pero WhatsApp QR está desconectado */}
+      {waConfig?.activo && waStatus && waStatus.status !== 'connected' && (
+        <div className="flex items-start gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 text-amber-200">
+          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="text-xs leading-relaxed">
+            <p className="font-bold text-amber-300">WhatsApp automático desconectado</p>
+            <p className="mt-0.5 text-amber-200/80">
+              Tenés la automatización activada, pero tu sesión QR no está conectada. Andá a <strong>Perfil → Recordatorios Automáticos WhatsApp</strong> para volver a vincular tu teléfono.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* === GYM MODE SUMMARY PANELS === */}
       {isGymMode && (gymTipoCobro === 'ambos' || gymTipoCobro === 'pase_libre' || gymTipoCobro === 'por_clases') && (
@@ -524,7 +674,7 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
 
         {/* Tabs de Filtro */}
         {!isGymMode && (
-          <div className="flex flex-wrap gap-2 mb-6">
+          <div className="flex flex-wrap gap-2 mb-3">
             <button onClick={() => setFilter('todos')} className={`px-4 py-2 rounded-lg font-medium transition-colors ${filter === 'todos' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200'}`}>Todos</button>
             <button onClick={() => setFilter('pagados')} className={`px-4 py-2 rounded-lg font-medium transition-colors ${filter === 'pagados' ? 'bg-emerald-500/20 text-emerald-400' : 'text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200'}`}>Pagados</button>
             <button onClick={() => setFilter('pendientes')} className={`px-4 py-2 rounded-lg font-medium transition-colors ${filter === 'pendientes' ? 'bg-red-500/20 text-red-400' : 'text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200'}`}>Pendientes</button>
@@ -533,6 +683,36 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
             <button onClick={() => setFilter('vencidos')} className={`px-4 py-2 rounded-lg font-medium transition-colors ${filter === 'vencidos' ? 'bg-red-500/20 text-red-400' : 'text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200'}`}>Vencidos</button>
           </div>
         )}
+
+        {/* Filtro rápido de avisos WhatsApp */}
+        <div className="flex flex-wrap items-center gap-2 mb-6">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 mr-1 flex items-center gap-1">
+            <MessageCircle className="w-3.5 h-3.5 text-[#25D366]" /> Avisos WA:
+          </span>
+          {[
+            { id: 'todos', label: 'Todos' },
+            { id: 'avisados', label: 'Avisados' },
+            { id: 'sin_avisar', label: 'Sin avisar' },
+            { id: 'error', label: 'Con error' },
+          ].map(opt => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setWaFilter(opt.id)}
+              className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors border ${
+                waFilter === opt.id
+                  ? opt.id === 'avisados'
+                    ? 'bg-[#25D366]/15 border-[#25D366]/40 text-[#25D366]'
+                    : opt.id === 'error'
+                    ? 'bg-red-500/15 border-red-500/40 text-red-400'
+                    : 'bg-zinc-700 border-zinc-600 text-white'
+                  : 'border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
 
         {loading ? (
           <div className="py-12 text-center text-zinc-500">Cargando pagos...</div>
@@ -561,16 +741,19 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
                         <span className="text-red-400">Pendiente</span>
                       )}
                       
-                      {!p.pagado && p.dias_para_vencer !== null && (
+                      {p.tipo_membresia !== 'por_clases' && p.dias_para_vencer !== null && p.dias_para_vencer !== undefined && (
                         <span className={`text-xs px-2 py-0.5 rounded-full ${
+                          p.pagado ? 'bg-emerald-500/10 text-emerald-300/80 border border-emerald-500/20' :
                           p.dias_para_vencer < 0 ? 'bg-red-500/20 text-red-400' : 
                           p.dias_para_vencer === 0 ? 'bg-orange-500/20 text-orange-400' : 
                           p.dias_para_vencer <= 2 ? 'bg-yellow-500/20 text-yellow-400' : 
-                          'bg-zinc-800 text-zinc-400'
+                          'bg-zinc-800 text-zinc-300'
                         }`}>
-                          {p.dias_para_vencer < 0 ? `Vencido hace ${Math.abs(p.dias_para_vencer)} días` : 
-                           p.dias_para_vencer === 0 ? 'Vence hoy' : 
-                           `Vence en ${p.dias_para_vencer} días`}
+                          {p.dias_para_vencer < 0
+                            ? `Vencido hace ${Math.abs(p.dias_para_vencer)} ${Math.abs(p.dias_para_vencer) === 1 ? 'día' : 'días'}`
+                            : p.dias_para_vencer === 0
+                            ? 'Vence hoy'
+                            : `Faltan ${p.dias_para_vencer} ${p.dias_para_vencer === 1 ? 'día' : 'días'}`}
                         </span>
                       )}
                       
@@ -590,6 +773,33 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
                           {p.tipo_membresia === 'pase_libre' ? 'Pase Libre' : 'Por Clases'}
                         </span>
                       )}
+
+                      {/* Badge de estado de aviso WhatsApp */}
+                      {p.ultimo_recordatorio_wa ? (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenWaHistory(p)}
+                          title="Ver historial de recordatorios WhatsApp"
+                          className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full font-semibold border transition-colors ${
+                            p.ultimo_recordatorio_wa.estado === 'enviado'
+                              ? 'bg-[#25D366]/10 border-[#25D366]/30 text-[#25D366] hover:bg-[#25D366]/20'
+                              : 'bg-red-500/15 border-red-500/30 text-red-300 hover:bg-red-500/25'
+                          }`}
+                        >
+                          <History className="w-3 h-3" />
+                          {p.ultimo_recordatorio_wa.estado === 'enviado'
+                            ? `Avisado ${formatShortDate(p.ultimo_recordatorio_wa.fecha_envio)} · ${p.ultimo_recordatorio_wa.origen === 'automatico' ? 'Auto' : 'Manual'}`
+                            : p.ultimo_recordatorio_wa.estado === 'sin_telefono'
+                            ? 'Sin tel. WA'
+                            : p.ultimo_recordatorio_wa.estado === 'sesion_desconectada'
+                            ? 'WA desconectado'
+                            : 'Error WA'}
+                        </button>
+                      ) : !p.pagado ? (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-zinc-800/80 text-zinc-500 border border-zinc-700/60">
+                          Sin avisar
+                        </span>
+                      ) : null}
                     </div>
                     
                     {/* Detalles Adicionales */}
@@ -605,10 +815,18 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
                           Pagó el {new Date(p.pago.fecha_pago).toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric' })}
                         </span>
                       )}
-                      {profile?.config_vencimiento_tipo === "fijo_por_alumno" && p.fecha_vencimiento_pago && (
-                        <span className="text-xs text-zinc-500">
-                          Vence los días {new Date(p.fecha_vencimiento_pago).getUTCDate()} de cada mes
-                        </span>
+                      {p.tipo_membresia !== 'por_clases' && (
+                        p.fecha_vencimiento_pago ? (
+                          <span className={`text-xs ${!p.pagado && p.dias_para_vencer < 0 ? 'text-red-400/90' : 'text-zinc-400'}`}>
+                            {p.pagado ? 'Próximo vencimiento' : 'Vencimiento'}:{' '}
+                            <span className="font-semibold text-zinc-200">{formatDueDate(p.fecha_vencimiento_pago)}</span>
+                            {profile?.config_vencimiento_tipo === "fijo_por_alumno" && (
+                              <span className="text-zinc-500"> (día {new Date(p.fecha_vencimiento_pago).getUTCDate()} de cada mes)</span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-zinc-500">Sin fecha de vencimiento asignada</span>
+                        )
                       )}
                     </div>
                   </div>
@@ -636,16 +854,6 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
                     <span className="text-zinc-500 text-xs uppercase md:hidden">Monto:</span>
                     <div className="font-medium text-emerald-400 flex items-center gap-2">
                       {p.pago?.monto ? `$${p.pago.monto}` : (p.pagado ? 'Sí' : '-')}
-                      
-                      {profile?.config_vencimiento_tipo === "fijo_por_alumno" && (
-                        <button 
-                          onClick={() => handleUpdatePaymentDate(p.id_alumno)} 
-                          className="p-1.5 text-zinc-500 hover:text-emerald-400 bg-zinc-800/50 hover:bg-zinc-800 rounded-md transition-colors ml-2" 
-                          title="Editar día de pago"
-                        >
-                          <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
-                        </button>
-                      )}
                     </div>
                   </div>
 
@@ -677,6 +885,21 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
                         </svg>
                       </button>
                       </>
+                    )}
+                    {p.tipo_membresia !== 'por_clases' && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenDueDateModal(p)}
+                        className="p-2 bg-zinc-800 text-zinc-400 hover:text-emerald-400 hover:bg-emerald-500/10 rounded-lg transition-colors"
+                        title="Editar fecha de vencimiento"
+                      >
+                        <svg xmlns="http://www.w3.org/2000/svg" className="w-5 h-5"
+                          fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round"
+                            strokeWidth="2"
+                            d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+                        </svg>
+                      </button>
                     )}
                     {!p.pagado ? (
                       <button onClick={() => handleMarkPaid(p.id_alumno)} className="p-2 bg-emerald-600/20 text-emerald-400 hover:bg-emerald-600 hover:text-white rounded-lg transition-colors" title="Marcar Pagado">
@@ -732,6 +955,175 @@ export default function FinancesPanel({ students, api, loadStudents, modal, prof
                  <button onClick={() => setReloadModal({isOpen: false})} className="px-4 py-2 text-sm font-bold tracking-widest uppercase text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-all">Cancelar</button>
               </div>
            </div>
+        </div>
+      )}
+
+      {/* MODAL DE ENVÍO MANUAL WHATSAPP (QR VINCULADO) */}
+      {waManualModal.isOpen && waManualModal.student && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-zinc-950/80 backdrop-blur-sm p-4 font-sans text-zinc-200">
+          <div className="w-full max-w-md bg-zinc-900 border border-zinc-800 p-6 flex flex-col gap-4 shadow-2xl rounded-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <MessageCircle className="w-5 h-5 text-[#25D366]" /> Enviar WhatsApp
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Para: <span className="text-zinc-200 font-semibold">{waManualModal.student.nombre_alumno}</span> ({waManualModal.student.telefono_alumno})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWaManualModal({ isOpen: false, student: null, message: '', sending: false })}
+                className="p-1 text-zinc-500 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <textarea
+              rows={4}
+              value={waManualModal.message}
+              onChange={(e) => setWaManualModal(prev => ({ ...prev, message: e.target.value }))}
+              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-sm text-zinc-100 outline-none focus:border-[#25D366]"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setWaManualModal({ isOpen: false, student: null, message: '', sending: false })}
+                className="px-4 py-2 text-xs font-bold uppercase tracking-wider text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSendManualWA}
+                disabled={waManualModal.sending || !waManualModal.message.trim()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-black uppercase tracking-wider bg-[#25D366] hover:bg-[#20bd5a] text-black rounded-lg disabled:opacity-50"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {waManualModal.sending ? 'Enviando...' : 'Enviar ahora'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DE EDICIÓN DE FECHA DE VENCIMIENTO (ESTÁNDAR / PASE LIBRE) */}
+      {dueDateModal.isOpen && dueDateModal.student && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-zinc-950/80 backdrop-blur-sm p-4 font-sans text-zinc-200">
+          <div className="w-full max-w-md bg-zinc-900 border border-zinc-800 p-6 flex flex-col gap-4 shadow-2xl rounded-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-lg font-bold text-white">Editar Fecha de Vencimiento</h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Alumno: <span className="text-zinc-200 font-semibold">{dueDateModal.student.nombre_alumno}</span>
+                  {dueDateModal.student.tipo_membresia === 'pase_libre' ? ' · Pase Libre' : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDueDateModal({ isOpen: false, student: null, dateValue: '', saving: false })}
+                className="p-1 text-zinc-500 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-semibold text-zinc-400">Nueva fecha de vencimiento</label>
+              <input
+                type="date"
+                value={dueDateModal.dateValue}
+                onChange={(e) => setDueDateModal(prev => ({ ...prev, dateValue: e.target.value }))}
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2.5 text-sm text-white outline-none focus:border-emerald-500"
+              />
+              <p className="text-[11px] text-zinc-500">
+                Los recordatorios automáticos de WhatsApp y el contador de días se calcularán en base a esta fecha.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDueDateModal({ isOpen: false, student: null, dateValue: '', saving: false })}
+                className="px-4 py-2 text-xs font-bold uppercase tracking-wider text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveDueDate}
+                disabled={dueDateModal.saving || !dueDateModal.dateValue}
+                className="px-4 py-2 text-xs font-black uppercase tracking-wider bg-emerald-500 hover:bg-emerald-400 text-black rounded-lg disabled:opacity-50"
+              >
+                {dueDateModal.saving ? 'Guardando...' : 'Guardar Fecha'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DE HISTORIAL DE RECORDATORIOS WHATSAPP */}
+      {waHistoryModal.isOpen && waHistoryModal.student && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-zinc-950/80 backdrop-blur-sm p-4 font-sans text-zinc-200">
+          <div className="w-full max-w-lg bg-zinc-900 border border-zinc-800 p-6 flex flex-col gap-4 shadow-2xl rounded-2xl max-h-[85vh]">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                  <History className="w-5 h-5 text-[#25D366]" /> Historial WhatsApp
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5">{waHistoryModal.student.nombre_alumno}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWaHistoryModal({ isOpen: false, student: null, logs: [], loading: false })}
+                className="p-1 text-zinc-500 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto space-y-2.5 pr-1">
+              {waHistoryModal.loading ? (
+                <p className="text-center text-sm text-zinc-500 py-8">Cargando historial...</p>
+              ) : waHistoryModal.logs.length === 0 ? (
+                <p className="text-center text-sm text-zinc-500 py-8">Sin recordatorios registrados.</p>
+              ) : (
+                waHistoryModal.logs.map((lg) => (
+                  <div key={lg.id_log} className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                          lg.estado === 'enviado'
+                            ? 'bg-[#25D366]/15 text-[#25D366]'
+                            : 'bg-red-500/15 text-red-400'
+                        }`}>
+                          {lg.estado === 'enviado' ? 'Enviado' : lg.estado}
+                        </span>
+                        <span className="text-zinc-300 font-semibold">{formatRuleLabel(lg.tipo_regla)}</span>
+                        <span className="text-zinc-500">· {lg.origen === 'automatico' ? 'Auto' : 'Manual'}</span>
+                      </div>
+                      <span className="text-zinc-500 text-[11px]">
+                        {new Date(lg.fecha_envio).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-300 leading-relaxed">{lg.mensaje_enviado}</p>
+                    {lg.error_detalle && (
+                      <p className="text-[11px] text-red-400">{lg.error_detalle}</p>
+                    )}
+                    {lg.estado !== 'enviado' && lg.estado !== 'sin_telefono' && (
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleRetryWaLog(lg.id_log)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200"
+                        >
+                          <RotateCcw className="w-3 h-3" /> Reintentar
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>
